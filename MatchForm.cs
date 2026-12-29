@@ -25,6 +25,13 @@ internal sealed partial class MatchForm : Form
     private sealed record Replay(Position Start, Step[] Steps, string Summary);
     private Replay? replay;
     private int shownSteps;
+    private bool preview, paused;
+    private readonly System.Windows.Forms.Timer clock = new() { Interval = 40 };
+    private readonly Panel track = new() { BackColor = Color.FromArgb(219, 221, 210) };
+    private readonly Panel remaining = new() { Dock = DockStyle.Left };
+    private long frameStart;
+    private int frameLength;
+    private int ActiveStep => preview ? shownSteps : shownSteps - 1;
 
     public MatchForm(IReadOnlyList<EngineSpec> players)
     {
@@ -78,7 +85,11 @@ internal sealed partial class MatchForm : Form
         restart.Click += async (_, _) => await BeginGame();
         Place(turn, 910, 159, 230, 44, "準備中", 17);
         Place(dice, 908, 210, 236, 62);
-        Place(hint, 910, 280, 232, 123);
+        Place(hint, 910, 274, 232, 116);
+        Place(track, 910, 391, 228, 10);
+        track.Controls.Add(remaining);
+        track.Visible = false;
+        clock.Tick += (_, _) => TickReplay();
         Place(confirm, 910, 412, 228, 48, "手を確定", 12);
         confirm.BackColor = Color.FromArgb(18, 93, 80);
         confirm.ForeColor = Color.White;
@@ -86,14 +97,21 @@ internal sealed partial class MatchForm : Form
         Place(undo, 910, 472, 109, 42, "一つ戻す");
         undo.Click += (_, _) =>
         {
-            if (replay != null) shownSteps--;
-            else if (board.Selected < 0 && path.Count > 0) path.RemoveAt(path.Count - 1);
+            if (replay != null)
+            {
+                shownSteps--;
+                preview = true;
+                paused = true;
+                UpdateView();
+                return;
+            }
+            if (board.Selected < 0 && path.Count > 0) path.RemoveAt(path.Count - 1);
             board.Selected = -1;
             UpdateView();
         };
         var help = new Button();
         Place(help, 1029, 472, 109, 42, "遊び方");
-        help.Click += (_, _) => MessageBox.Show(this, Instructions, "はじめてのバックギャモン");
+        help.Click += (_, _) => WithClockStopped(() => MessageBox.Show(this, Instructions, "はじめてのバックギャモン"));
         Place(example, 910, 526, 228, 40, "動かし方の例を見る");
         example.Click += (_, _) =>
         {
@@ -117,7 +135,8 @@ internal sealed partial class MatchForm : Form
         最初は青と琥珀が１個ずつ振り、大きい方がその２個を使います。
         次の番からは２個ずつ自動で振ります。
 
-        琥珀の番は「１枚動かす」で矢印の通りに進みます。「一つ戻す」で見直せます。
+        琥珀の番は自動です。色のついたサイコロと同じ色の矢印が移動を示します。
+        バーが空になると次へ進みます。「一時停止」や「一つ戻す」で見直せます。
         琥珀は青とは逆に１から24を目指し、19〜24に集めてから上がります。
 
         ① 緑の輪の駒をクリックし、黄色い移動先をクリックします。
@@ -186,11 +205,14 @@ internal sealed partial class MatchForm : Form
             "draw" => "引き分け",
             _ => busy ? "対局を準備中…" : "あなたの番"
         };
+        clock.Stop();
+        track.Visible = replay != null && !failed;
         if (failed) { ShowDice([]); return; }
         if (replay != null)
         {
-            ShowOpponent(replay, before);
+            ShowOpponent(replay, preview ? p : before);
             ShowDice(played);
+            StartFrame();
             return;
         }
         if (game.Result != null)
@@ -231,29 +253,73 @@ internal sealed partial class MatchForm : Form
     private void ShowOpponent(Replay review, Position before)
     {
         int count = review.Steps.Length;
-        bool done = shownSteps == count;
-        turn.Text = $"相手の番　{shownSteps} / {count}";
+        turn.Text = count == 0 ? "相手の番" : $"相手の番　{ActiveStep + 1} / {count}";
         turn.ForeColor = amber.ForeColor;
         confirm.Enabled = true;
-        confirm.Text = done ? (game.Result == null ? "あなたの番へ" : "結果を見る") : "１枚動かす";
+        confirm.Text = paused ? "再生を続ける" : "一時停止";
         undo.Enabled = shownSteps > 0;
-        example.Enabled = !done;
-        example.Text = "まとめて進める";
+        example.Enabled = true;
+        example.Text = game.Result != null ? "結果を見る" : "自分の番へ進む";
         if (count == 0)
         {
             hint.Text = "琥珀は動ける駒がないので、パスしました。";
             return;
         }
 
-        int index = Math.Max(0, shownSteps - 1);
-        var step = review.Steps[index];
+        var step = review.Steps[ActiveStep];
         board.LastStep = step;
         bool hit = step.To != 0 && before.Own(step.To) == -1;
-        string action = step.From == 25 ? "バーから復帰" : step.To == 0 ? "１枚上がり" : "琥珀の移動";
-        hint.Text = (shownSteps == 0 ? "これから" : "いまの動き") + $"　{action}\n" +
-            Describe(before, step) + "\n" +
-            (hit ? "青１枚を中央のバーへ" : "") +
-            (done ? "\n相手の番はここまでです。" : "");
+        // 琥珀はバーを０、上がりを25として大きい番号へ進む。
+        int distance = (step.To == 0 ? 25 : step.To) - (step.From == 25 ? 0 : step.From);
+        string note = distance < step.Die ? "余った目は使わず上がり" :
+            hit ? "青１枚を中央のバーへ" :
+            step.From == 25 ? "中央のバーから復帰" :
+            step.To == 0 ? "琥珀が１枚上がり" : "琥珀は番号が増える方へ";
+        hint.Text = $"{(preview ? "これから" : "移動後")}　{PointName(step.From)} → {PointName(step.To)}\n" +
+            $"出目 {step.Die}　進む距離 {distance} マス\n{note}\n" +
+            (paused ? "一時停止中" : preview ? "バーが空になると動きます。" :
+            shownSteps < count ? "次の出目へ進みます。" : game.Result == null ? "次はあなたの番です。" : "まもなく結果を表示します。");
+    }
+
+    // 遅延したタイマー通知が来ても、１回で複数の移動を飛ばさない。
+    private void StartFrame()
+    {
+        frameLength = preview ? 1800 : 1500;
+        remaining.BackColor = board.LastStep == null ? amber.ForeColor : board.MoveColor;
+        remaining.Width = track.ClientSize.Width;
+        frameStart = Environment.TickCount64;
+        if (!paused && !busy && !closing.IsCancellationRequested) clock.Start();
+    }
+
+    private void TickReplay()
+    {
+        if (!clock.Enabled || replay == null) return;
+        long left = Math.Max(0, frameLength - (Environment.TickCount64 - frameStart));
+        remaining.Width = (int)(track.ClientSize.Width * left / frameLength);
+        if (left > 0) return;
+        if (preview)
+        {
+            shownSteps++;
+            preview = false;
+        }
+        else if (shownSteps < replay.Steps.Length) preview = true;
+        else
+        {
+            FinishReplay();
+            return;
+        }
+        UpdateView();
+    }
+
+    private void WithClockStopped(Action action)
+    {
+        bool running = clock.Enabled;
+        clock.Stop();
+        try { action(); }
+        finally
+        {
+            if (running && !closing.IsCancellationRequested && replay != null) StartFrame();
+        }
     }
 
     private void ShowDice(IEnumerable<Step> played)
@@ -261,11 +327,18 @@ internal sealed partial class MatchForm : Form
         while (dice.Controls.Count > 0) dice.Controls[0].Dispose();
         if (failed || roll.A == 0 || (game.Result != null && replay == null)) return;
         var values = roll.A == roll.B ? new List<int> {roll.A, roll.A, roll.A, roll.A} : [roll.A, roll.B];
-        if (replay == null)
-            foreach (var step in played) values.Remove(step.Die);
+        // 振った順と使う順は異なる。ゾロ目のときも１回分ずつ照合する。
+        var used = played.Select(s => s.Die).ToList();
+        int shown = 0;
         foreach (int value in values)
         {
-            var face = new Label { Text = char.ConvertFromUtf32(0x267F + value), BackColor = replay == null ? Color.White : Color.FromArgb(255, 229, 176),
+            bool spent = used.Remove(value);
+            bool current = board.LastStep?.Die == value && (roll.A != roll.B || shown == ActiveStep);
+            shown++;
+            if (replay == null && spent) continue;
+            var face = new Label { Text = char.ConvertFromUtf32(0x267F + value),
+                BackColor = current ? board.MoveColor : spent ? Color.Gainsboro : Color.White,
+                ForeColor = spent && !current ? Color.DimGray : Color.Black,
                 Font = diceFont, TextAlign = ContentAlignment.MiddleCenter,
                 Size = new Size(49 * DeviceDpi / 96, 49 * DeviceDpi / 96), Margin = new Padding(3 * DeviceDpi / 96), AccessibleName = $"出目 {value}" };
             dice.Controls.Add(face);
@@ -275,8 +348,13 @@ internal sealed partial class MatchForm : Form
     private async Task BeginGame()
     {
         if (busy) return;
-        if (!failed && (game.History.Count > 0 || path.Count > 0) && game.Result == null &&
-            MessageBox.Show("今の対局を中断しますか？", Text, MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+        if (!failed && (game.History.Count > 0 || path.Count > 0) && game.Result == null)
+        {
+            bool restartGame = false;
+            WithClockStopped(() => restartGame = MessageBox.Show(this, "今の対局を中断しますか？", Text,
+                MessageBoxButtons.YesNo) == DialogResult.Yes);
+            if (!restartGame) return;
+        }
         await Run(async () =>
         {
             replay = null;
@@ -297,7 +375,7 @@ internal sealed partial class MatchForm : Form
 
     private async Task Respond()
     {
-        if (!game.Current.First)
+        if (game.Result == null && !game.Current.First)
         {
             string move = await bot!.Command($"genmove second {roll}", closing.Token);
             var start = game.Current;
@@ -308,6 +386,8 @@ internal sealed partial class MatchForm : Form
             string summary = $"相手の手　{roll.A}・{roll.B}　{route}";
             replay = new Replay(start, steps, summary);
             shownSteps = 0;
+            preview = steps.Length > 0;
+            paused = false;
             last.Text = game.History.Count == 1 ? $"初投　青 {roll.A} ・ 琥珀 {roll.B}　相手が先手です" : $"相手の出目　{roll.A}・{roll.B}";
         }
         if (game.Result != null)
@@ -337,12 +417,8 @@ internal sealed partial class MatchForm : Form
         if (!confirm.Enabled) return;
         if (replay != null)
         {
-            if (shownSteps == replay.Steps.Length) FinishReplay();
-            else
-            {
-                shownSteps++;
-                UpdateView();
-            }
+            paused = !paused;
+            UpdateView();
             return;
         }
         if (bot == null) return;
@@ -387,6 +463,7 @@ internal sealed partial class MatchForm : Form
         if (!closing.IsCancellationRequested)
         {
             e.Cancel = true;
+            clock.Stop();
             closing.Cancel();
             Enabled = false;
             _ = CloseAfterEngine();
@@ -396,6 +473,7 @@ internal sealed partial class MatchForm : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        clock.Dispose();
         diceFont.Dispose();
         closing.Dispose();
         base.OnFormClosed(e);

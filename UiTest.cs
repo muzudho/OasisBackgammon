@@ -15,6 +15,13 @@ internal sealed partial class MatchForm
             try
             {
                 while (form.busy) await Task.Delay(20);
+                // 残りの対局は待ち時間だけを短縮し、通常の再生処理を通す。
+                void AdvanceFrame()
+                {
+                    form.frameStart -= form.frameLength;
+                    form.TickReplay();
+                }
+
                 bool triedUndo = false;
                 bool sawOpponent = false;
                 while (form.game.Result == null || form.replay != null)
@@ -24,13 +31,32 @@ internal sealed partial class MatchForm
                     {
                         int count = form.game.History.Count;
                         var start = form.board.State;
-                        if (form.shownSteps != 0 || start != review.Start || form.board.Sources.Count != 0)
+                        if (form.shownSteps != 0 || start != review.Start || form.board.Sources.Count != 0 ||
+                            !form.clock.Enabled || !form.track.Visible)
                             throw new Exception("Opponent preview failed");
+
                         foreach (var step in review.Steps)
                         {
                             var expected = form.board.State.ApplyStep(step);
-                            await form.Commit();
-                            if (form.board.LastStep != step || form.board.State.Pips(true) != expected.Pips(true) ||
+                            if (!form.preview || form.board.LastStep != step ||
+                                form.dice.Controls.Cast<Label>().Single(c => c.BackColor == form.board.MoveColor).Text !=
+                                    char.ConvertFromUtf32(0x267F + step.Die))
+                                throw new Exception("Wrong die or preview");
+                            if (!sawOpponent)
+                            {
+                                // 最初だけ本物のTickで、操作なしで移動することを確認する。
+                                form.confirm.PerformClick();
+                                if (form.clock.Enabled || !form.paused) throw new Exception("Pause failed");
+                                form.confirm.PerformClick();
+                                form.frameStart -= form.frameLength / 2;
+                                form.TickReplay();
+                                if (form.remaining.Width >= form.track.Width || form.remaining.Width == 0)
+                                    throw new Exception("Countdown failed");
+                                for (int i = 0; i < 200 && form.preview; i++) await Task.Delay(10);
+                            }
+                            else AdvanceFrame();
+                            if (form.preview || form.board.LastStep != step ||
+                                form.board.State.Pips(true) != expected.Pips(true) ||
                                 form.board.State.Pips(false) != expected.Pips(false))
                                 throw new Exception("Opponent movement failed");
                             if (!sawOpponent)
@@ -39,13 +65,16 @@ internal sealed partial class MatchForm
                                 form.DrawToBitmap(shot, new Rectangle(Point.Empty, form.Size));
                                 shot.Save(Path.Combine(folder, "opponent.png"));
                                 form.undo.PerformClick();
-                                if (form.board.State != start) throw new Exception("Replay undo failed");
-                                await form.Commit();
+                                if (form.board.State != start || form.clock.Enabled || !form.preview)
+                                    throw new Exception("Replay undo failed");
+                                form.confirm.PerformClick();
+                                AdvanceFrame();
                                 sawOpponent = true;
                             }
+                            AdvanceFrame();
                         }
-                        await form.Commit();
-                        if (form.replay != null || form.game.History.Count != count || form.board.LastStep != null)
+                        if (review.Steps.Length == 0) AdvanceFrame();
+                        if (form.clock.Enabled || form.replay != null || form.game.History.Count != count || form.board.LastStep != null)
                             throw new Exception("Replay changed the record");
                         continue;
                     }

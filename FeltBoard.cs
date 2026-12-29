@@ -15,6 +15,12 @@ internal sealed class FeltBoard : Control
     internal int Selected { get; set; } = -1;
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     internal Step? LastStep { get; set; }
+    internal Color MoveColor => LastStep?.Die switch
+    {
+        1 or 4 => Color.FromArgb(255, 218, 75),
+        2 or 5 => Color.FromArgb(97, 231, 255),
+        _ => Color.FromArgb(255, 160, 205)
+    };
     public event Action<int>? Pick;
 
     // 描画とクリック判定は同じ論理座標を参照する。
@@ -142,20 +148,37 @@ internal sealed class FeltBoard : Control
                 0 => new(836, 244),
                 _ => new(Area(point).X + 30, point <= 12 ? 332 : 244)
             };
-            var from = End(step.From);
-            var to = End(step.To);
+            using var accent = new SolidBrush(MoveColor);
             using var outline = new Pen(Color.FromArgb(36, 31, 24), 9);
-            using var arrow = new Pen(highlight, 5);
-            g.DrawLine(outline, from, to);
-            g.DrawLine(arrow, from, to);
-            g.FillEllipse(highlight, from.X - 8, from.Y - 8, 16, 16);
-            g.FillEllipse(highlight, to.X - 16, to.Y - 16, 32, 32);
-            Write(step.To == 0 ? "上" : step.To.ToString(), to.X, to.Y, Brushes.Black);
-            var angle = Math.Atan2(to.Y - from.Y, to.X - from.X);
-            PointF Wing(double offset) => new(to.X - 33 * (float)Math.Cos(angle + offset),
-                to.Y - 33 * (float)Math.Sin(angle + offset));
-            var tip = new PointF(to.X - 16 * (float)Math.Cos(angle), to.Y - 16 * (float)Math.Sin(angle));
-            g.DrawLines(arrow, new PointF[] { Wing(-0.34), tip, Wing(0.34) });
+            using var arrow = new Pen(accent, 5);
+            // 琥珀は 12→13 で段を移る。上がりの余り目には架空のマスを描かない。
+            int start = step.From == 25 ? 0 : step.From;
+            int finish = step.To == 0 ? 25 : step.To;
+            var from = End(step.From);
+            g.FillEllipse(accent, from.X - 8, from.Y - 8, 16, 16);
+            for (int number = start + 1; number <= finish; number++)
+            {
+                var to = End(number == 25 ? 0 : number);
+                g.DrawLine(outline, from, to);
+                g.DrawLine(arrow, from, to);
+                if (number == finish)
+                {
+                    var angle = Math.Atan2(to.Y - from.Y, to.X - from.X);
+                    PointF Wing(double offset) => new(to.X - 33 * (float)Math.Cos(angle + offset),
+                        to.Y - 33 * (float)Math.Sin(angle + offset));
+                    var tip = new PointF(to.X - 16 * (float)Math.Cos(angle), to.Y - 16 * (float)Math.Sin(angle));
+                    g.DrawLines(arrow, new PointF[] { Wing(-0.34), tip, Wing(0.34) });
+                }
+                from = to;
+            }
+            for (int number = start + 1; number <= finish; number++)
+            {
+                var at = End(number == 25 ? 0 : number);
+                int radius = number == finish ? 16 : 12;
+                g.FillEllipse(Brushes.Black, at.X - radius - 2, at.Y - radius - 2, radius * 2 + 4, radius * 2 + 4);
+                g.FillEllipse(accent, at.X - radius, at.Y - radius, radius * 2, radius * 2);
+                Write(number == 25 ? "上" : number.ToString(), at.X, at.Y, Brushes.Black);
+            }
         }
         else
         {
