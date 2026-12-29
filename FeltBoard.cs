@@ -107,7 +107,6 @@ internal sealed class FeltBoard : Control
             Write(i.ToString(), x, y - dir * 12, Brushes.White);
             Stack(x, y + dir * 26, dir, State[i]);
             if (Sources.Contains(i)) g.DrawEllipse(active, x - 24, y + dir * 26 - 24, 48, 48);
-            if (LastStep?.To == i) Write("▼", x, y + dir * 220, highlight);
         }
 
         Stack(408, 50, 1, -State.AmberBar);
@@ -134,7 +133,34 @@ internal sealed class FeltBoard : Control
             g.FillEllipse(highlight, x - 14, y - 14, 28, 28);
             Write(point == 0 ? "上" : point.ToString(), x, y, Brushes.Black);
         }
-        Write("13   ←   24       ／       12   →   1   →   上がり", 204, 288, Brushes.White);
-        Write("青の進行方向     上段 ←     下段 →", 610, 288, Brushes.White);
+        if (LastStep is Step step)
+        {
+            // 駒の枚数が変わっても、矢印の両端は同じ番号を指す。
+            static Point End(int point) => point switch
+            {
+                25 => new(408, 239),
+                0 => new(836, 244),
+                _ => new(Area(point).X + 30, point <= 12 ? 332 : 244)
+            };
+            var from = End(step.From);
+            var to = End(step.To);
+            using var outline = new Pen(Color.FromArgb(36, 31, 24), 9);
+            using var arrow = new Pen(highlight, 5);
+            g.DrawLine(outline, from, to);
+            g.DrawLine(arrow, from, to);
+            g.FillEllipse(highlight, from.X - 8, from.Y - 8, 16, 16);
+            g.FillEllipse(highlight, to.X - 16, to.Y - 16, 32, 32);
+            Write(step.To == 0 ? "上" : step.To.ToString(), to.X, to.Y, Brushes.Black);
+            var angle = Math.Atan2(to.Y - from.Y, to.X - from.X);
+            PointF Wing(double offset) => new(to.X - 33 * (float)Math.Cos(angle + offset),
+                to.Y - 33 * (float)Math.Sin(angle + offset));
+            var tip = new PointF(to.X - 16 * (float)Math.Cos(angle), to.Y - 16 * (float)Math.Sin(angle));
+            g.DrawLines(arrow, new PointF[] { Wing(-0.34), tip, Wing(0.34) });
+        }
+        else
+        {
+            Write("青の道順     13 → 12 に折り返す     ←     24", 204, 288, Brushes.White);
+            Write("下段は右へ →     ６〜１に集合   →   上がり", 610, 288, Brushes.White);
+        }
     }
 }

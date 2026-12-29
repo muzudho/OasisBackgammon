@@ -16,9 +16,39 @@ internal sealed partial class MatchForm
             {
                 while (form.busy) await Task.Delay(20);
                 bool triedUndo = false;
-                while (form.game.Result == null)
+                bool sawOpponent = false;
+                while (form.game.Result == null || form.replay != null)
                 {
                     if (form.failed) throw new Exception(form.hint.Text);
+                    if (form.replay is { } review)
+                    {
+                        int count = form.game.History.Count;
+                        var start = form.board.State;
+                        if (form.shownSteps != 0 || start != review.Start || form.board.Sources.Count != 0)
+                            throw new Exception("Opponent preview failed");
+                        foreach (var step in review.Steps)
+                        {
+                            var expected = form.board.State.ApplyStep(step);
+                            await form.Commit();
+                            if (form.board.LastStep != step || form.board.State.Pips(true) != expected.Pips(true) ||
+                                form.board.State.Pips(false) != expected.Pips(false))
+                                throw new Exception("Opponent movement failed");
+                            if (!sawOpponent)
+                            {
+                                using var shot = new Bitmap(form.Width, form.Height);
+                                form.DrawToBitmap(shot, new Rectangle(Point.Empty, form.Size));
+                                shot.Save(Path.Combine(folder, "opponent.png"));
+                                form.undo.PerformClick();
+                                if (form.board.State != start) throw new Exception("Replay undo failed");
+                                await form.Commit();
+                                sawOpponent = true;
+                            }
+                        }
+                        await form.Commit();
+                        if (form.replay != null || form.game.History.Count != count || form.board.LastStep != null)
+                            throw new Exception("Replay changed the record");
+                        continue;
+                    }
                     var steps = form.moves[0].Steps;
                     if (steps.Length > 0)
                     {
@@ -48,7 +78,7 @@ internal sealed partial class MatchForm
                     if (!form.confirm.Enabled) throw new Exception("Cannot confirm turn");
                     await form.Commit();
                 }
-                if (form.failed || !triedUndo || form.game.Reason != "bear-off") throw new Exception(form.hint.Text);
+                if (form.failed || !sawOpponent || !triedUndo || form.game.Reason != "bear-off") throw new Exception(form.hint.Text);
                 result = 0;
             }
             catch (Exception error) { File.WriteAllText(Path.Combine(folder, "ui-error.txt"), error.ToString()); }

@@ -20,6 +20,11 @@ internal sealed partial class MatchForm : Form
     private EngineClient? bot;
     private DateTimeOffset started;
     private bool busy, failed;
+    private readonly Label goal = new();
+    // 確定済みの相手の番だけを再生する。巻き戻してもエンジンや棋譜は進めない。
+    private sealed record Replay(Position Start, Step[] Steps, string Summary);
+    private Replay? replay;
+    private int shownSteps;
 
     public MatchForm(IReadOnlyList<EngineSpec> players)
     {
@@ -81,7 +86,8 @@ internal sealed partial class MatchForm : Form
         Place(undo, 910, 472, 109, 42, "一つ戻す");
         undo.Click += (_, _) =>
         {
-            if (board.Selected < 0 && path.Count > 0) path.RemoveAt(path.Count - 1);
+            if (replay != null) shownSteps--;
+            else if (board.Selected < 0 && path.Count > 0) path.RemoveAt(path.Count - 1);
             board.Selected = -1;
             UpdateView();
         };
@@ -91,13 +97,18 @@ internal sealed partial class MatchForm : Form
         Place(example, 910, 526, 228, 40, "動かし方の例を見る");
         example.Click += (_, _) =>
         {
+            if (replay != null)
+            {
+                FinishReplay();
+                return;
+            }
             var step = NextSteps().First();
             if (board.Selected != step.From) Pick(step.From);
             string from = step.From == 25 ? "バー" : step.From.ToString();
             string to = step.To == 0 ? "上がり" : step.To.ToString();
             hint.Text = $"例　{from} → {to}（出目 {step.Die}）\n移動元を選びました。黄色い印の「{to}」を押してみましょう。";
         };
-        Place(new Label(), 910, 574, 230, 104, "青の駒を15枚、右下の出口へ。\n相手が２枚以上いる所には\n止まれません。１枚なら\n取って中央に戻せます。", 10);
+        Place(goal, 910, 574, 230, 104, "", 10);
         Shown += async (_, _) => await BeginGame();
     }
 
@@ -105,6 +116,9 @@ internal sealed partial class MatchForm : Form
         青があなた、琥珀が相手。先に15枚を盤の外へ出すと勝ちです。
         最初は青と琥珀が１個ずつ振り、大きい方がその２個を使います。
         次の番からは２個ずつ自動で振ります。
+
+        琥珀の番は「１枚動かす」で矢印の通りに進みます。「一つ戻す」で見直せます。
+        琥珀は青とは逆に１から24を目指し、19〜24に集めてから上がります。
 
         ① 緑の輪の駒をクリックし、黄色い移動先をクリックします。
         ② 青は上段の24から左へ進み、13→12で下段に折り返し、
@@ -125,7 +139,7 @@ internal sealed partial class MatchForm : Form
 
     private void Pick(int at)
     {
-        if (busy || failed || game.Result != null || !game.Current.First) return;
+        if (replay != null || busy || failed || game.Result != null || !game.Current.First) return;
         if (board.Targets.Contains(at))
         {
             path.Add(NextSteps().First(m => m.From == board.Selected && m.To == at));
@@ -137,21 +151,34 @@ internal sealed partial class MatchForm : Form
 
     private void UpdateView()
     {
-        var p = game.Current;
-        foreach (var step in path) p = p.ApplyStep(step);
+        var p = replay?.Start ?? game.Current;
+        IEnumerable<Step> played = replay == null ? path : replay.Steps.Take(shownSteps);
+        var before = p;
+        foreach (var step in played)
+        {
+            before = p;
+            p = p.ApplyStep(step);
+        }
+        board.LastStep = null;
+        int home = Enumerable.Range(1, 6).Sum(i => Math.Max(0, p[i]));
+        goal.Text = home + p.Off(true) < 15
+            ? $"青を右下の１〜６に集めよう\n集まった駒　{home} / 15 枚\n全員揃ったら右へ出します。\n先に15枚出せば勝ち！"
+            : $"右の「上がり」へ出そう\n上がった青　{p.Off(true)} / 15 枚\n先に15枚出せば勝ち！";
         board.State = p;
         blue.Text = $"●  あなた    残り {p.Pips(true)} マス   ／   上がり {p.Off(true)} 枚";
         amber.Text = $"●  琥珀    残り {p.Pips(false)} マス   ／   上がり {p.Off(false)} 枚";
-        bool active = !busy && !failed && game.Result == null && p.First;
+        bool active = replay == null && !busy && !failed && game.Result == null && p.First;
         board.Sources = active ? NextSteps().Select(m => m.From).ToHashSet() : [];
         board.Targets = active ? NextSteps().Where(m => m.From == board.Selected).Select(m => m.To).ToHashSet() : [];
         board.Invalidate();
         bool full = active && board.Sources.Count == 0;
         confirm.Text = full && path.Count == 0 ? "パス" : "手を確定";
         confirm.Enabled = full;
+        example.Text = "動かし方の例を見る";
         example.Enabled = active && !full;
         undo.Enabled = active && (path.Count > 0 || board.Selected >= 0);
         restart.Enabled = bots.Enabled = !busy;
+        turn.ForeColor = blue.ForeColor;
         turn.Text = failed ? "対局を中断" : game.Result switch
         {
             "first-win" => "あなたの勝ち！",
@@ -159,23 +186,86 @@ internal sealed partial class MatchForm : Form
             "draw" => "引き分け",
             _ => busy ? "対局を準備中…" : "あなたの番"
         };
-        if (failed) return;
-        if (game.Result != null) hint.Text = "対局終了。棋譜を保存しました。";
+        if (failed) { ShowDice([]); return; }
+        if (replay != null)
+        {
+            ShowOpponent(replay, before);
+            ShowDice(played);
+            return;
+        }
+        if (game.Result != null)
+        {
+            hint.Text = "対局終了。棋譜を保存しました。";
+            goal.Text = "";
+        }
         else if (busy) hint.Text = "フェルトと通信中です。";
         else if (full) hint.Text = path.Count == 0 ? "動かせる駒がありません。パスで相手の番へ。" : "この手でよければ「手を確定」を押してください。";
-        else if (board.Selected >= 0) hint.Text = "黄色い印の場所をクリック。別の駒を選び直すこともできます。";
-        else if (p.Bar > 0) hint.Text = "まず中央のバーをクリックして、取られた駒を戻します。";
-        else if (p.Pips(true) > 0 && Enumerable.Range(7, 18).All(i => p[i] <= 0))
-            hint.Text = "全員が１〜６に集合！ 緑の輪の駒を選び、右の「上がり」へ出しましょう。";
-        else hint.Text = (game.History.Count == 0 ? $"初投　青 {roll.A} ・ 琥珀 {roll.B}\n" : "") +
-            "緑の輪の青い駒を選んでください。出目１個で１回、ゾロ目なら４回動かせます。";
+        else if (board.Selected >= 0)
+        {
+            var choices = NextSteps().Where(s => s.From == board.Selected).Distinct();
+            hint.Text = "黄色い行き先をクリック。\n" + string.Join("\n", choices.Select(s => Describe(p, s)));
+        }
+        else
+        {
+            var step = NextSteps().First();
+            string guide = p.Bar > 0 ? "中央のバーの青を先に戻します。"
+                : step.To == 0 ? "右の「上がり」へ出せます。"
+                : "緑の輪の青い駒をクリック。";
+            hint.Text = $"{guide}\n例　{Describe(p, step)}\n" +
+                (roll.A == roll.B ? "ゾロ目は４回動けます。" : "出目ごとに駒を選べます。");
+        }
+        ShowDice(played);
+    }
+
+    private static string PointName(int point) => point switch
+    {
+        25 => "バー", 0 => "上がり", _ => point.ToString()
+    };
+
+    private static string Describe(Position before, Step step)
+    {
+        string hit = step.To != 0 && before.Own(step.To) == -1 ? "（取る）" : "";
+        return $"{step.Die}の目で {PointName(step.From)} → {PointName(step.To)}{hit}";
+    }
+
+    private void ShowOpponent(Replay review, Position before)
+    {
+        int count = review.Steps.Length;
+        bool done = shownSteps == count;
+        turn.Text = $"相手の番　{shownSteps} / {count}";
+        turn.ForeColor = amber.ForeColor;
+        confirm.Enabled = true;
+        confirm.Text = done ? (game.Result == null ? "あなたの番へ" : "結果を見る") : "１枚動かす";
+        undo.Enabled = shownSteps > 0;
+        example.Enabled = !done;
+        example.Text = "まとめて進める";
+        if (count == 0)
+        {
+            hint.Text = "琥珀は動ける駒がないので、パスしました。";
+            return;
+        }
+
+        int index = Math.Max(0, shownSteps - 1);
+        var step = review.Steps[index];
+        board.LastStep = step;
+        bool hit = step.To != 0 && before.Own(step.To) == -1;
+        string action = step.From == 25 ? "バーから復帰" : step.To == 0 ? "１枚上がり" : "琥珀の移動";
+        hint.Text = (shownSteps == 0 ? "これから" : "いまの動き") + $"　{action}\n" +
+            Describe(before, step) + "\n" +
+            (hit ? "青１枚を中央のバーへ" : "") +
+            (done ? "\n相手の番はここまでです。" : "");
+    }
+
+    private void ShowDice(IEnumerable<Step> played)
+    {
         while (dice.Controls.Count > 0) dice.Controls[0].Dispose();
-        if (roll.A == 0 || game.Result != null) return;
+        if (failed || roll.A == 0 || (game.Result != null && replay == null)) return;
         var values = roll.A == roll.B ? new List<int> {roll.A, roll.A, roll.A, roll.A} : [roll.A, roll.B];
-        foreach (var step in path) values.Remove(step.Die);
+        if (replay == null)
+            foreach (var step in played) values.Remove(step.Die);
         foreach (int value in values)
         {
-            var face = new Label { Text = char.ConvertFromUtf32(0x267F + value), BackColor = Color.White,
+            var face = new Label { Text = char.ConvertFromUtf32(0x267F + value), BackColor = replay == null ? Color.White : Color.FromArgb(255, 229, 176),
                 Font = diceFont, TextAlign = ContentAlignment.MiddleCenter,
                 Size = new Size(49 * DeviceDpi / 96, 49 * DeviceDpi / 96), Margin = new Padding(3 * DeviceDpi / 96), AccessibleName = $"出目 {value}" };
             dice.Controls.Add(face);
@@ -189,6 +279,7 @@ internal sealed partial class MatchForm : Form
             MessageBox.Show("今の対局を中断しますか？", Text, MessageBoxButtons.YesNo) != DialogResult.Yes) return;
         await Run(async () =>
         {
+            replay = null;
             await Release();
             failed = false;
             started = DateTimeOffset.UtcNow;
@@ -197,7 +288,6 @@ internal sealed partial class MatchForm : Form
             path.Clear();
             moves.Clear();
             board.Selected = -1;
-            board.LastStep = null;
             last.Text = $"最初の出目　青 {roll.A} ・ 琥珀 {roll.B}　青からスタート";
             bot = await EngineClient.Start(players[bots.SelectedIndex], closing.Token);
             if (!game.Current.First) await bot.Command("clear_board second", closing.Token);
@@ -210,16 +300,15 @@ internal sealed partial class MatchForm : Form
         if (!game.Current.First)
         {
             string move = await bot!.Command($"genmove second {roll}", closing.Token);
+            var start = game.Current;
+            var steps = start.Turns(roll).First(t => t.ToString() == move).Steps;
             game.Play(roll, move);
-            var steps = move.Replace("25/", "バー/").Replace("/0", "/上").Replace("/", "→").Replace(",", "  ");
-            last.Text = (game.History.Count == 1 ? "初投は琥珀が先　" : "") + $"琥珀の手　{roll.A}・{roll.B}　{(move == "pass" ? "パス" : steps)}";
-            board.LastStep = null;
-            if (move != "pass" && !move.EndsWith("/0", StringComparison.Ordinal))
-            {
-                var to = int.Parse(move.Split(',')[^1].Split('/')[1]);
-                board.LastStep = new Step(0, to, 0);
-            }
-            if (game.Result == null) roll = Roll.Throw(Random.Shared, false);
+            string route = steps.Length == 0 ? "パス" :
+                string.Join("  ", steps.Select(s => $"{PointName(s.From)}→{PointName(s.To)}"));
+            string summary = $"相手の手　{roll.A}・{roll.B}　{route}";
+            replay = new Replay(start, steps, summary);
+            shownSteps = 0;
+            last.Text = game.History.Count == 1 ? $"初投　青 {roll.A} ・ 琥珀 {roll.B}　相手が先手です" : $"相手の出目　{roll.A}・{roll.B}";
         }
         if (game.Result != null)
         {
@@ -228,12 +317,35 @@ internal sealed partial class MatchForm : Form
             await Release();
             return;
         }
-        moves = game.Current.Turns(roll);
+        if (replay == null) moves = game.Current.Turns(roll);
+    }
+
+    private void FinishReplay()
+    {
+        last.Text = replay!.Summary;
+        replay = null;
+        if (game.Result == null)
+        {
+            roll = Roll.Throw(Random.Shared, false);
+            moves = game.Current.Turns(roll);
+        }
+        UpdateView();
     }
 
     private async Task Commit()
     {
-        if (!confirm.Enabled || bot == null) return;
+        if (!confirm.Enabled) return;
+        if (replay != null)
+        {
+            if (shownSteps == replay.Steps.Length) FinishReplay();
+            else
+            {
+                shownSteps++;
+                UpdateView();
+            }
+            return;
+        }
+        if (bot == null) return;
         await Run(async () =>
         {
             var move = Candidates().First().ToString();
