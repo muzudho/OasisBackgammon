@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.muzudho.oasisbackgammon.local-match",
+  "title": "バックギャモンローカルマッチ",
+  "caption": "フェルトと遊ぶはじめての１局",
+  "executable": "OasisBackgammon.exe",
+  "version": "0.1.0",
+  "minimumGameOasisVersion": "5.0.0",
+  "lobbyBadge": "BACKGAMMON",
+  "localLeague": {
+    "gameKey": "Backgammon",
+    "displayName": "バックギャモン",
+    "engineProtocol": "backgammon-gtp-v1",
+    "protocolLabel": "Backgammon-GTP v1",
+    "providesEngineProtocolCheck": true,
+    "supportsRuleSelection": false,
+    "firstPlayer": "青",
+    "secondPlayer": "琥珀"
+  },
+  "gameRecordFolderKey": "Backgammon",
+  "gameRecordFolders": {
+    "relativeTo": "lobbyData",
+    "file": "reports/oasisbackgammon-local/record-folders.json"
+  }
+}
